@@ -11,8 +11,15 @@ MODULE configs
   INTEGER, ALLOCATABLE :: initial_atom_types_count(:)
   INTEGER(KIND=8), ALLOCATABLE ::pka_events_id(:)
   REAL (KIND=DBL), ALLOCATABLE :: pka_events_vec(:,:),pka_events_ke(:),pka_min_sep(:,:)
-  INTEGER, ALLOCATABLE :: pka_events_mass(:),pka_events_step(:)
+  INTEGER(KIND=8), ALLOCATABLE :: pka_events_mass(:),pka_events_step(:)
   CHARACTER (LEN=2), ALLOCATABLE :: pka_events_ele(:)
+
+  ! Used atom tracking (open-addressing hash table)
+  INTEGER(KIND=8), ALLOCATABLE :: used_atom_keys(:)
+  INTEGER, ALLOCATABLE :: used_atom_values(:)
+  LOGICAL, ALLOCATABLE :: used_atom_occupied(:)
+  INTEGER :: used_atom_table_size=0
+  INTEGER :: used_atom_count=0
   integer,dimension(8) :: timevalues
   
   INTEGER, PARAMETER :: num_analysis_bins=10
@@ -32,16 +39,12 @@ SUBROUTINE create_configs
   INTEGER(KIND=8) :: choice
   INTEGER :: isteps,ii,jj,ichannel,num_PKAs_step,ienergy,ipkas,jenergy
   REAL(KIND=DBL) :: cumtime,ireal,remain,ke,jrealvector(3),irealvector(3)
-  logical :: found,bca_flag
+  logical :: found,bca_flag,hash_found
   CHARACTER (LEN=10000) :: outstr,tempstr,tempstr2
   INTEGER :: ievent,ifiles,foundi,jevent
   CHARACTER (LEN=30) :: date
   INTEGER(8) ::itime,num_above_threshold
   REAL(KIND=DBL) :: total_channelpkas
-  INTEGER(KIND=8), ALLOCATABLE ::temp_pka_events_id(:)
-  REAL (KIND=DBL), ALLOCATABLE :: temp_pka_events_vec(:,:),temp_pka_events_ke(:),temp_pka_min_sep(:,:)
-  INTEGER, ALLOCATABLE :: temp_pka_events_mass(:),temp_pka_events_step(:)
-  CHARACTER (LEN=2), ALLOCATABLE :: temp_pka_events_ele(:)
   
   
   !16/4/19 - separation tracking
@@ -81,6 +84,8 @@ SUBROUTINE create_configs
   cumtime=timestep
   num_events=0
   num_events_previous=0
+
+  CALL used_atom_hash_init(1024)
   IF (do_bca) CALL bca_setup()
   
     call random_seed(size=getsize)
@@ -197,51 +202,11 @@ SUBROUTINE create_configs
        num_PKAs_step=num_PKAs_step+1
      END IF
      write(log_unit,*) 'channel ',ichannel,': ',num_PKAs_step,' PKAs required in timestep ',isteps 
-     ! increase arrays by required amount
-     !print *,allocated(pka_events_id)
-!stop
-IF(ALLOCATED(pka_events_id))THEN
- IF(ALLOCATED(temp_pka_events_id))THEN
-   DEALLOCATE(temp_pka_events_id,temp_pka_events_vec, &
-          temp_pka_events_ele,temp_pka_events_mass, &
-          temp_pka_events_step,temp_pka_events_ke,temp_pka_min_sep)
- END IF
- ALLOCATE(temp_pka_events_id(num_events),temp_pka_events_vec(num_events,3), &
-          temp_pka_events_ele(num_events),temp_pka_events_mass(num_events), &
-          temp_pka_events_step(num_events),temp_pka_events_ke(num_events), &
-          temp_pka_min_sep(num_events,2*totalglobal_num_pka_recoil_points_master+2))   
- temp_pka_events_id(1:num_events)=pka_events_id(1:num_events)
- temp_pka_events_vec(1:num_events,1:3)=pka_events_vec(1:num_events,1:3)
- temp_pka_events_ele(1:num_events)=pka_events_ele(1:num_events)
- temp_pka_events_mass(1:num_events)=pka_events_mass(1:num_events)
- temp_pka_events_step(1:num_events)=pka_events_step(1:num_events)
- temp_pka_events_ke(1:num_events)=pka_events_ke(1:num_events)
- temp_pka_min_sep(1:num_events,:)=pka_min_sep(1:num_events,:)
- DEALLOCATE(pka_events_id,pka_events_vec, &
-          pka_events_ele,pka_events_mass, &
-          pka_events_step,pka_events_ke,pka_min_sep)
-            
- ALLOCATE(pka_events_id(num_events+num_PKAs_step),pka_events_vec(num_events+num_PKAs_step,3), &
-          pka_events_ele(num_events+num_PKAs_step),pka_events_mass(num_events+num_PKAs_step), &
-          pka_events_step(num_events+num_PKAs_step),pka_events_ke(num_events+num_PKAs_step), &
-          pka_min_sep(num_events+num_PKAs_step,2*totalglobal_num_pka_recoil_points_master+2))
- pka_events_id(1:num_events)=temp_pka_events_id(1:num_events)
- pka_events_vec(1:num_events,1:3)=temp_pka_events_vec(1:num_events,1:3)
- pka_events_ele(1:num_events)=temp_pka_events_ele(1:num_events)
- pka_events_mass(1:num_events)=temp_pka_events_mass(1:num_events)
- pka_events_step(1:num_events)=temp_pka_events_step(1:num_events)
- pka_events_ke(1:num_events)=temp_pka_events_ke(1:num_events)  
- pka_min_sep(1:num_events,:)=temp_pka_min_sep(1:num_events,:)        
-ELSE
-  ALLOCATE(pka_events_id(num_events+num_PKAs_step),pka_events_vec(num_events+num_PKAs_step,3), &
-          pka_events_ele(num_events+num_PKAs_step),pka_events_mass(num_events+num_PKAs_step), &
-          pka_events_step(num_events+num_PKAs_step),pka_events_ke(num_events+num_PKAs_step), &
-          pka_min_sep(num_events+num_PKAs_step,2*totalglobal_num_pka_recoil_points_master+2)) 
-END IF     
-     
-  !STOP   
-     
-    
+     ! Skip channels with no PKAs in this timestep
+     IF(num_PKAs_step.LE.0) CYCLE
+
+     ! Only grow when capacity is exceeded
+     CALL ensure_pka_events_capacity(num_events+num_PKAs_step,num_events)
 
      !cycle
      DO ipkas=1,num_PKAs_step
@@ -253,18 +218,11 @@ choiceloop:DO WHILE (.not.found)
         !PRINT *,choice,num_events,ipkas,isteps
         ! in a given timestep, we are allowing the same atom to be hit twice
         ! first check if atom has been hit before
-        ievent=1
-        foundi=num_events+1
-        DO 
-         IF(ievent.gt.num_events) exit
-         !5/4/2019 we are now keeping all events, so atoms may appear more than once
-         ! search whole list and take last state.
-         !print *,choice,pka_events_id(ievent),ievent,num_events
-         IF(choice==pka_events_id(ievent)) foundi=ievent
-         ievent=ievent+1
-        END DO
+        hash_found=.false.
+        foundi=0
+        CALL used_atom_hash_get(choice,hash_found,foundi)
         
-        IF(foundi.LE.num_events) THEN
+        IF(hash_found) THEN
          IF((pka_events_mass(foundi)==config_parent_nums(ichannel)).AND. &
 (TRIM(ADJUSTL(pka_events_ele(foundi)))==TRIM(ADJUSTL(config_parent_eles(ichannel))))) THEN 
           found=.true.
@@ -324,6 +282,9 @@ choiceloop:DO WHILE (.not.found)
         pka_min_sep(ievent,2:)=0._DBL
        !END IF
        pka_events_step(ievent)=isteps
+
+       ! Update used-atom lookup
+       CALL used_atom_hash_put(choice,ievent)
        
        ! 15/4/2019 - select from cumulative
        CALL random_number(ireal)
@@ -523,17 +484,20 @@ END DO
   
 
  ELSE
-   jenergy=1
-   jevent=1
-   DO
-    IF(jenergy>totalglobal_num_pka_recoil_points_master) exit
-    IF(pka_events_ke(jevent)<=totalglobal_pka_recoil_energies_master(jenergy)) THEN
-     
-     exit
-    END IF
-    jenergy=jenergy+1
-   END DO  
-   event_dist(jenergy)=event_dist(jenergy)+1
+   ! If no PKA events have occurred yet, there is nothing to bin.
+   IF(num_events.GT.0) THEN
+    jenergy=1
+    jevent=1
+    DO
+     IF(jenergy>totalglobal_num_pka_recoil_points_master) exit
+     IF(pka_events_ke(jevent)<=totalglobal_pka_recoil_energies_master(jenergy)) THEN
+      
+      exit
+     END IF
+     jenergy=jenergy+1
+    END DO  
+    event_dist(jenergy)=event_dist(jenergy)+1
+   END IF
  END IF ! num_events
  IF((num_events-num_events_previous)>0) THEN
   !write(pka_events,*) '#  ',isteps
@@ -618,9 +582,233 @@ CLOSE(pka_analysis)
 
 if(do_bca) call bca_close()
 
+! free used atom hash
+CALL used_atom_hash_free()
+
 
 
 END SUBROUTINE create_configs
+
+
+! Ensure that the pka_events arrays can hold at least 'required_events' entries.
+SUBROUTINE ensure_pka_events_capacity(required_events,used_events)
+  use configs
+  implicit none
+  INTEGER, INTENT(in) :: required_events,used_events
+  INTEGER :: current_cap,new_cap,nsep
+  INTEGER(KIND=8), ALLOCATABLE :: new_id(:)
+  REAL (KIND=DBL), ALLOCATABLE :: new_vec(:,:),new_ke(:),new_min_sep(:,:)
+  INTEGER(KIND=8), ALLOCATABLE :: new_mass(:),new_step(:)
+  CHARACTER (LEN=2), ALLOCATABLE :: new_ele(:)
+
+  IF(required_events.LE.0) RETURN
+
+  current_cap=0
+  IF(ALLOCATED(pka_events_id)) current_cap=SIZE(pka_events_id)
+  IF(required_events.LE.current_cap) RETURN
+
+  new_cap=MAX(1,current_cap)
+  DO WHILE(new_cap.LT.required_events)
+   new_cap=new_cap*2
+  END DO
+
+  nsep=2*totalglobal_num_pka_recoil_points_master+2
+
+  ALLOCATE(new_id(new_cap),new_vec(new_cap,3),new_ele(new_cap), &
+           new_mass(new_cap),new_step(new_cap),new_ke(new_cap), &
+           new_min_sep(new_cap,nsep))
+
+  IF((used_events.GT.0).AND.(current_cap.GT.0)) THEN
+   new_id(1:used_events)=pka_events_id(1:used_events)
+   new_vec(1:used_events,1:3)=pka_events_vec(1:used_events,1:3)
+   new_ele(1:used_events)=pka_events_ele(1:used_events)
+   new_mass(1:used_events)=pka_events_mass(1:used_events)
+   new_step(1:used_events)=pka_events_step(1:used_events)
+   new_ke(1:used_events)=pka_events_ke(1:used_events)
+   new_min_sep(1:used_events,1:nsep)=pka_min_sep(1:used_events,1:nsep)
+  END IF
+
+  CALL move_alloc(new_id,pka_events_id)
+  CALL move_alloc(new_vec,pka_events_vec)
+  CALL move_alloc(new_ele,pka_events_ele)
+  CALL move_alloc(new_mass,pka_events_mass)
+  CALL move_alloc(new_step,pka_events_step)
+  CALL move_alloc(new_ke,pka_events_ke)
+  CALL move_alloc(new_min_sep,pka_min_sep)
+
+END SUBROUTINE ensure_pka_events_capacity
+
+
+INTEGER FUNCTION used_atom_hash_pos(key,table_size)
+  use configs
+  implicit none
+  INTEGER(KIND=8), INTENT(in) :: key
+  INTEGER, INTENT(in) :: table_size
+
+  used_atom_hash_pos=INT(MODULO(key,INT(table_size,KIND=8)))+1
+
+END FUNCTION used_atom_hash_pos
+
+
+SUBROUTINE used_atom_hash_init(min_size)
+  use configs
+  implicit none
+  INTEGER, INTENT(in) :: min_size
+  INTEGER :: n
+
+  n=16
+  DO WHILE(n.LT.MAX(16,min_size))
+   n=n*2
+  END DO
+
+  used_atom_table_size=n
+  used_atom_count=0
+
+  IF(ALLOCATED(used_atom_keys)) THEN
+   DEALLOCATE(used_atom_keys,used_atom_values,used_atom_occupied)
+  END IF
+
+  ALLOCATE(used_atom_keys(used_atom_table_size), &
+           used_atom_values(used_atom_table_size), &
+           used_atom_occupied(used_atom_table_size))
+  used_atom_occupied=.false.
+
+END SUBROUTINE used_atom_hash_init
+
+
+SUBROUTINE used_atom_hash_free()
+  use configs
+  implicit none
+
+  IF(ALLOCATED(used_atom_keys)) THEN
+   DEALLOCATE(used_atom_keys,used_atom_values,used_atom_occupied)
+  END IF
+  used_atom_table_size=0
+  used_atom_count=0
+
+END SUBROUTINE used_atom_hash_free
+
+
+SUBROUTINE used_atom_hash_get(key,found,val)
+  use configs
+  implicit none
+  INTEGER(KIND=8), INTENT(in) :: key
+  LOGICAL, INTENT(out) :: found
+  INTEGER, INTENT(out) :: val
+  INTEGER, EXTERNAL :: used_atom_hash_pos
+  INTEGER :: idx,probe
+
+  found=.false.
+  val=0
+
+  IF(.NOT.ALLOCATED(used_atom_keys)) RETURN
+  IF(used_atom_table_size.LE.0) RETURN
+
+  idx=used_atom_hash_pos(key,used_atom_table_size)
+  DO probe=1,used_atom_table_size
+   IF(.NOT.used_atom_occupied(idx)) THEN
+    found=.false.
+    RETURN
+   END IF
+   IF(used_atom_keys(idx)==key) THEN
+    found=.true.
+    val=used_atom_values(idx)
+    RETURN
+   END IF
+   idx=idx+1
+   IF(idx.GT.used_atom_table_size) idx=1
+  END DO
+
+END SUBROUTINE used_atom_hash_get
+
+
+SUBROUTINE used_atom_hash_resize(min_new_size)
+  use configs
+  implicit none
+  INTEGER, INTENT(in) :: min_new_size
+  INTEGER, EXTERNAL :: used_atom_hash_pos
+  INTEGER :: old_size,new_size,ii,idx,probe
+  INTEGER(KIND=8), ALLOCATABLE :: new_keys(:)
+  INTEGER, ALLOCATABLE :: new_vals(:)
+  LOGICAL, ALLOCATABLE :: new_occ(:)
+
+  IF(.NOT.ALLOCATED(used_atom_keys)) THEN
+   CALL used_atom_hash_init(min_new_size)
+   RETURN
+  END IF
+
+  old_size=used_atom_table_size
+  new_size=MAX(16,old_size)
+  DO WHILE(new_size.LT.MAX(16,min_new_size))
+   new_size=new_size*2
+  END DO
+
+  ALLOCATE(new_keys(new_size),new_vals(new_size),new_occ(new_size))
+  new_occ=.false.
+
+  DO ii=1,old_size
+   IF(.NOT.used_atom_occupied(ii)) CYCLE
+
+   idx=used_atom_hash_pos(used_atom_keys(ii),new_size)
+   DO probe=1,new_size
+    IF(.NOT.new_occ(idx)) THEN
+     new_occ(idx)=.true.
+     new_keys(idx)=used_atom_keys(ii)
+     new_vals(idx)=used_atom_values(ii)
+     EXIT
+    END IF
+    idx=idx+1
+    IF(idx.GT.new_size) idx=1
+   END DO
+  END DO
+
+  CALL move_alloc(new_keys,used_atom_keys)
+  CALL move_alloc(new_vals,used_atom_values)
+  CALL move_alloc(new_occ,used_atom_occupied)
+  used_atom_table_size=new_size
+
+END SUBROUTINE used_atom_hash_resize
+
+
+SUBROUTINE used_atom_hash_put(key,val)
+  use configs
+  implicit none
+  INTEGER(KIND=8), INTENT(in) :: key
+  INTEGER, INTENT(in) :: val
+  INTEGER, EXTERNAL :: used_atom_hash_pos
+  INTEGER :: idx,probe
+
+  IF(.NOT.ALLOCATED(used_atom_keys)) THEN
+   CALL used_atom_hash_init(1024)
+  END IF
+
+  ! keep load factor reasonably low for fast probing
+  IF(REAL(used_atom_count+1,DBL).GT.0.7_DBL*REAL(used_atom_table_size,DBL)) THEN
+   CALL used_atom_hash_resize(2*used_atom_table_size)
+  END IF
+
+  idx=used_atom_hash_pos(key,used_atom_table_size)
+  DO probe=1,used_atom_table_size
+   IF(.NOT.used_atom_occupied(idx)) THEN
+    used_atom_occupied(idx)=.true.
+    used_atom_keys(idx)=key
+    used_atom_values(idx)=val
+    used_atom_count=used_atom_count+1
+    RETURN
+   END IF
+
+   IF(used_atom_keys(idx)==key) THEN
+    used_atom_values(idx)=val
+    RETURN
+   END IF
+
+   idx=idx+1
+   IF(idx.GT.used_atom_table_size) idx=1
+  END DO
+
+  ! should never happen (table is resized before it becomes too full)
+
+END SUBROUTINE used_atom_hash_put
 
 
 SUBROUTINE define_atom(atmass,atele,numbertype)
