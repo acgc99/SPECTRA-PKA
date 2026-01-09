@@ -214,7 +214,7 @@ SUBROUTINE create_configs
        !print *,ipkas
 choiceloop:DO WHILE (.not.found) 
         CALL random_number(ireal)
-        choice=NINT(ireal*REAL(natoms,DBL), KIND=8)
+        choice=INT(ireal*REAL(natoms,DBL), KIND=8) + 1_8
         !PRINT *,choice,num_events,ipkas,isteps
         ! in a given timestep, we are allowing the same atom to be hit twice
         ! first check if atom has been hit before
